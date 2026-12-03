@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -205,17 +206,40 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
                     repository.setLoadedModel(firstCompleted.spec.id)
                 }
             }
-            repository.loadedModel.collectLatest { loaded ->
-                if (loaded != null && !loaded.localFilePath.isNullOrBlank()) {
-                    _previewModelSpec.value = null
-                    ensureNativeContextLoaded(loaded, repository.ensureSettingsInitialized())
-                } else if (_previewModelSpec.value == null) {
-                    loadMutex.withLock {
-                        loadedNativeKey = null
-                        llmService.releaseContext()
+            repository.loadedModel
+                .distinctUntilChangedBy { m -> m?.let { loaded -> "${loaded.spec.id}|${loaded.localFilePath}|${loaded.status}" } }
+                .collectLatest { loaded ->
+                    if (loaded != null && !loaded.localFilePath.isNullOrBlank()) {
+                        val wasPreview = _previewModelSpec.value != null
+                        _previewModelSpec.value = null
+                        if (wasPreview) {
+                            startCleanThreadIfCurrentHasPreview(loaded.spec.id)
+                        }
+                        ensureNativeContextLoaded(loaded, repository.ensureSettingsInitialized())
+                    } else if (_previewModelSpec.value == null) {
+                        loadMutex.withLock {
+                            loadedNativeKey = null
+                            llmService.releaseContext()
+                        }
                     }
                 }
-            }
+        }
+    }
+
+    private suspend fun startCleanThreadIfCurrentHasPreview(modelId: String) {
+        val currentThreadId = activeThreadId.value ?: return
+        val existingMsgs = repository.getMessagesOnce(currentThreadId)
+        val hasPreview = existingMsgs.any {
+            it.role == "assistant" && (
+                it.content.contains("[Preview Engine", ignoreCase = true) ||
+                    it.content.contains("No GGUF Weights Loaded", ignoreCase = true)
+                )
+        }
+        if (hasPreview) {
+            repository.createThread(
+                title = "New Offline Chat",
+                modelId = modelId
+            )
         }
     }
 
@@ -380,6 +404,7 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
             stopGeneration()
             val currentSettings = repository.ensureSettingsInitialized()
             _previewModelSpec.value = null
+            startCleanThreadIfCurrentHasPreview(state.spec.id)
             repository.setLoadedModel(state.spec.id)
             ensureNativeContextLoaded(state, currentSettings)
         }
@@ -521,7 +546,8 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
                     prompt = trimmed,
                     history = history,
                     spec = spec,
-                    settings = currentSettings
+                    settings = currentSettings,
+                    isPreviewMode = isPreview
                 ).collect { event ->
                     when (event) {
                         is TokenStreamEvent.Token -> {

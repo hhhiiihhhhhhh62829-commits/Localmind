@@ -40,7 +40,8 @@ interface LlamaNativeBridge {
         prompt: String,
         history: List<ChatMessageEntity>,
         spec: ModelSpec,
-        settings: InferenceSettingsEntity
+        settings: InferenceSettingsEntity,
+        isPreviewMode: Boolean = false
     ): Flow<TokenStreamEvent>
 
     suspend fun releaseContext()
@@ -211,14 +212,24 @@ class LocalLlmService(
         prompt: String,
         history: List<ChatMessageEntity>,
         spec: ModelSpec,
-        settings: InferenceSettingsEntity
+        settings: InferenceSettingsEntity,
+        isPreviewMode: Boolean
     ): Flow<TokenStreamEvent> {
+        if (isPreviewMode) {
+            return streamPreviewFallback(prompt, history, spec, settings)
+        }
         val ctxId = activeContextId
         val info = activeContextInfo
         if (ctxId != null && info?.isNativeEngineActive == true) {
             return streamNativeCompletion(ctxId, prompt, history, spec, settings)
         }
-        return streamPreviewFallback(prompt, history, spec, settings)
+        return flow {
+            emit(
+                TokenStreamEvent.Error(
+                    "Model weights for ${spec.name} are not loaded in native memory. Tap the model selector at the top to reload."
+                )
+            )
+        }
     }
 
     private fun streamNativeCompletion(
@@ -349,6 +360,17 @@ class LocalLlmService(
         }
     }.buffer(Channel.UNLIMITED)
 
+    private fun isSyntheticOrErrorAssistantMessage(content: String): Boolean {
+        val trimmed = content.trim()
+        return trimmed.isEmpty() ||
+            trimmed.startsWith("⚠️") ||
+            trimmed == "(Generation stopped)" ||
+            trimmed.contains("[Preview Engine", ignoreCase = true) ||
+            trimmed.contains("No GGUF Weights Loaded", ignoreCase = true) ||
+            trimmed.contains("Offline Preview Mode", ignoreCase = true) ||
+            trimmed.contains("To get real AI answers from", ignoreCase = true)
+    }
+
     private suspend fun buildFormattedChatPrompt(
         contextId: Int,
         prompt: String,
@@ -356,9 +378,37 @@ class LocalLlmService(
         spec: ModelSpec,
         settings: InferenceSettingsEntity
     ): String {
-        val recentHistory = history
-            .filter { it.content.isNotBlank() }
-            .takeLast(12)
+        // Drop the newly inserted current user message from the tail of history
+        val withoutCurrentPrompt = if (
+            history.lastOrNull()?.role == "user" &&
+            history.lastOrNull()?.content?.trim() == prompt.trim()
+        ) {
+            history.dropLast(1)
+        } else {
+            history
+        }
+
+        // Remove any synthetic Preview Engine / Error assistant replies along with their preceding user prompt
+        val cleanedHistory = mutableListOf<ChatMessageEntity>()
+        for (msg in withoutCurrentPrompt) {
+            if (msg.content.isBlank()) continue
+            if (msg.role == "assistant" && isSyntheticOrErrorAssistantMessage(msg.content)) {
+                if (cleanedHistory.lastOrNull()?.role == "user") {
+                    cleanedHistory.removeAt(cleanedHistory.lastIndex)
+                }
+                continue
+            }
+            if (msg.role == "user" && cleanedHistory.lastOrNull()?.role == "user") {
+                cleanedHistory[cleanedHistory.lastIndex] = msg
+            } else {
+                cleanedHistory.add(msg)
+            }
+        }
+        if (cleanedHistory.lastOrNull()?.role == "user") {
+            cleanedHistory.removeAt(cleanedHistory.lastIndex)
+        }
+
+        val recentHistory = cleanedHistory.takeLast(8)
 
         val chatMessages = buildList<Map<String, Any>> {
             val supportsSystem = !spec.family.contains("Gemma", ignoreCase = true)
@@ -367,17 +417,12 @@ class LocalLlmService(
             }
 
             recentHistory.forEachIndexed { index, msg ->
-                val isCurrentUserMsg = index == recentHistory.lastIndex &&
-                    msg.role == "user" &&
-                    msg.content.trim() == prompt.trim()
-                if (!isCurrentUserMsg) {
-                    val content = if (!supportsSystem && index == 0 && settings.systemPrompt.isNotBlank() && msg.role == "user") {
-                        "${settings.systemPrompt.trim()}\n\n${msg.content}"
-                    } else {
-                        msg.content
-                    }
-                    add(mapOf("role" to msg.role, "content" to content))
+                val content = if (!supportsSystem && index == 0 && settings.systemPrompt.isNotBlank() && msg.role == "user") {
+                    "${settings.systemPrompt.trim()}\n\n${msg.content}"
+                } else {
+                    msg.content
                 }
+                add(mapOf("role" to msg.role, "content" to content))
             }
 
             val finalUserContent = if (!supportsSystem && recentHistory.isEmpty() && settings.systemPrompt.isNotBlank()) {
