@@ -1,0 +1,6 @@
+{
+  "name": "LocalMind",
+  "description": "Private 100% offline open-weights GGUF AI model hub and local chat assistant with hardware compatibility checks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

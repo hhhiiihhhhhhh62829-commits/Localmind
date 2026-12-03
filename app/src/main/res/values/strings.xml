@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">LocalMind</string>
+    <string name="tagline_offline">100% Offline • On-Device GGUF</string>
+    <string name="nav_hardware">Device</string>
+    <string name="nav_models">Models</string>
+    <string name="nav_chat">Chat</string>
+    <string name="onboarding_title">Hardware Readiness</string>
+    <string name="onboarding_subtitle">Inspect device memory and storage before downloading quantized GGUF weights.</string>
+    <string name="action_refresh_hardware">Re-scan Hardware</string>
+    <string name="action_explore_models">Open Model Hub</string>
+    <string name="action_start_chat">Go to Offline Chat</string>
+    <string name="badge_recommended">Recommended</string>
+    <string name="badge_may_be_slow">May Be Slow</string>
+    <string name="badge_insufficient_ram">Insufficient RAM</string>
+    <string name="badge_offline_ready">Offline Ready</string>
+    <string name="badge_no_model">No Model Loaded</string>
+    <string name="storage_warning_title">Low Storage Space</string>
+    <string name="action_download">Download</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_load_model">Load Model</string>
+    <string name="action_loaded">Loaded</string>
+    <string name="action_new_chat">New Chat</string>
+    <string name="action_stop_generating">Stop Generating</string>
+    <string name="action_send">Send</string>
+    <string name="settings_title">Inference Settings</string>
+    <string name="action_reset_recommended">Reset to Recommended</string>
+    <string name="chat_input_placeholder">Message %1$s offline…</string>
+    <string name="chat_no_model_placeholder">Load a local GGUF model to begin…</string>
+</resources>
