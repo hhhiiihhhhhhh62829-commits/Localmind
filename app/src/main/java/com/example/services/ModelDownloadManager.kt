@@ -64,22 +64,32 @@ class ModelDownloadManager(
         val partFile = File(modelsDir, "${spec.fileName}.part")
 
         if (finalFile.exists() && finalFile.length() > 1024L * 1024L) {
-            scope.launch {
-                repository.upsertModelProgress(
-                    DownloadedModelEntity(
-                        modelId = spec.id,
-                        status = DownloadStatus.COMPLETED.name,
-                        bytesDownloaded = finalFile.length(),
-                        totalBytes = finalFile.length(),
-                        speedMbps = 0f,
-                        localFilePath = finalFile.absolutePath,
-                        errorMessage = null,
-                        isLoaded = false,
-                        updatedAt = System.currentTimeMillis()
+            val (validHeader, _) = GgufHeaderInspector.inspect(finalFile.absolutePath)
+            if (validHeader) {
+                scope.launch {
+                    val existing = repository.getModelRecord(spec.id)
+                    val shouldLoad = existing?.isLoaded == true || repository.getLoadedModelOnce() == null
+                    repository.upsertModelProgress(
+                        DownloadedModelEntity(
+                            modelId = spec.id,
+                            status = DownloadStatus.COMPLETED.name,
+                            bytesDownloaded = finalFile.length(),
+                            totalBytes = finalFile.length(),
+                            speedMbps = 0f,
+                            localFilePath = finalFile.absolutePath,
+                            errorMessage = null,
+                            isLoaded = shouldLoad,
+                            updatedAt = System.currentTimeMillis()
+                        )
                     )
-                )
+                    if (shouldLoad) {
+                        repository.setLoadedModel(spec.id)
+                    }
+                }
+                return DownloadStartResult.Started
+            } else {
+                finalFile.delete()
             }
-            return DownloadStartResult.Started
         }
 
         val existingBytes = if (partFile.exists()) partFile.length() else 0L
@@ -115,31 +125,41 @@ class ModelDownloadManager(
                     )
                 )
 
-                val requestBuilder = Request.Builder()
-                    .url(spec.downloadUrl)
-                    .header("User-Agent", "LocalMind-Android/1.0")
-
-                if (currentBytes > 0L) {
-                    requestBuilder.header("Range", "bytes=$currentBytes-")
+                fun openResponse(offsetBytes: Long): okhttp3.Response {
+                    val req = Request.Builder()
+                        .url(spec.downloadUrl)
+                        .header("User-Agent", "LocalMind-Android/1.0")
+                    if (offsetBytes > 0L) {
+                        req.header("Range", "bytes=$offsetBytes-")
+                    }
+                    return client.newCall(req.build()).execute()
                 }
 
-                client.newCall(requestBuilder.build()).execute().use { response ->
-                    if (!response.isSuccessful && response.code != 206) {
-                        // If server rejects Range (416), restart clean
-                        if (response.code == 416) {
-                            partFile.delete()
-                            currentBytes = 0L
+                var response = openResponse(currentBytes)
+                if (response.code == 416) {
+                    response.close()
+                    partFile.delete()
+                    currentBytes = 0L
+                    response = openResponse(0L)
+                }
+
+                response.use { activeResponse ->
+                    if (!activeResponse.isSuccessful && activeResponse.code != 206) {
+                        val hint = when (activeResponse.code) {
+                            401, 403 -> "Access denied or gated model (HTTP ${activeResponse.code})."
+                            404 -> "Model file not found at URL (HTTP 404)."
+                            else -> "HTTP ${activeResponse.code}: ${activeResponse.message}"
                         }
-                        throw IllegalStateException("HTTP ${response.code}: ${response.message}")
+                        throw IllegalStateException(hint)
                     }
 
-                    val isPartial = response.code == 206
+                    val isPartial = activeResponse.code == 206
                     if (!isPartial && currentBytes > 0L) {
                         partFile.delete()
                         currentBytes = 0L
                     }
 
-                    val body = response.body ?: throw IllegalStateException("Empty download stream")
+                    val body = activeResponse.body ?: throw IllegalStateException("Empty download stream")
                     val contentLength = body.contentLength()
                     if (contentLength > 0L) {
                         totalBytes = if (isPartial) currentBytes + contentLength else contentLength
@@ -222,7 +242,16 @@ class ModelDownloadManager(
                     val renamed = partFile.renameTo(finalFile)
                     val storedPath = if (renamed) finalFile.absolutePath else partFile.absolutePath
 
+                    val (validGguf, _) = GgufHeaderInspector.inspect(storedPath)
+                    if (!validGguf) {
+                        File(storedPath).delete()
+                        throw IllegalStateException(
+                            "Downloaded file is not a valid GGUF model (missing GGUF header). Please retry or check URL."
+                        )
+                    }
+
                     val existingRecord = repository.getModelRecord(spec.id)
+                    val shouldLoad = existingRecord?.isLoaded == true || repository.getLoadedModelOnce() == null
                     repository.upsertModelProgress(
                         DownloadedModelEntity(
                             modelId = spec.id,
@@ -232,10 +261,13 @@ class ModelDownloadManager(
                             speedMbps = 0f,
                             localFilePath = storedPath,
                             errorMessage = null,
-                            isLoaded = existingRecord?.isLoaded ?: false,
+                            isLoaded = shouldLoad,
                             updatedAt = System.currentTimeMillis()
                         )
                     )
+                    if (shouldLoad) {
+                        repository.setLoadedModel(spec.id)
+                    }
                     clearTelemetry(spec.id)
                 }
             } catch (ce: CancellationException) {

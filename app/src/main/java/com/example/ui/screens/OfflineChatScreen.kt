@@ -33,8 +33,10 @@ import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Speed
@@ -48,6 +50,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -95,11 +98,14 @@ import com.example.ui.theme.TextSecondary
 fun OfflineChatScreen(
     activeModelSpec: ModelSpec?,
     isDownloadedModelLoaded: Boolean,
+    isModelLoading: Boolean,
+    modelError: String?,
     downloadedModels: List<ModelDownloadState>,
     threads: List<ChatThreadEntity>,
     activeThreadId: Long?,
     messages: List<ChatMessageEntity>,
     liveMetrics: LiveGenerationMetrics,
+    onDismissModelError: () -> Unit,
     onSelectModel: (ModelDownloadState) -> Unit,
     onActivatePreviewEngine: () -> Unit,
     onGoToModelHub: () -> Unit,
@@ -117,9 +123,15 @@ fun OfflineChatScreen(
 
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.content) {
+    LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    LaunchedEffect(messages.lastOrNull()?.content?.length) {
+        if (liveMetrics.isGenerating && messages.isNotEmpty()) {
+            listState.scrollToItem(messages.lastIndex)
         }
     }
 
@@ -194,7 +206,8 @@ fun OfflineChatScreen(
                                         Spacer(modifier = Modifier.height(3.dp))
                                         OfflineStatusBadge(
                                             isOfflineReady = isDownloadedModelLoaded,
-                                            isPreviewMode = !isDownloadedModelLoaded && activeModelSpec != null
+                                            isPreviewMode = !isDownloadedModelLoaded && activeModelSpec != null,
+                                            isLoading = isModelLoading
                                         )
                                     }
                                     Icon(
@@ -360,6 +373,61 @@ fun OfflineChatScreen(
                             )
                         }
                     }
+
+                    AnimatedVisibility(visible = isModelLoading) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            LinearProgressIndicator(
+                                color = Emerald400,
+                                trackColor = ObsidianElevated,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = modelError != null) {
+                if (modelError != null) {
+                    Surface(
+                        color = RoseContainer,
+                        border = BorderStroke(1.dp, Rose500.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = "Model error",
+                                tint = Rose400,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = modelError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Rose400,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = onDismissModelError,
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss error",
+                                    tint = Rose400,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -392,7 +460,8 @@ fun OfflineChatScreen(
                             message = msg,
                             isStreamingThis = liveMetrics.isGenerating &&
                                 msg.id == messages.lastOrNull()?.id &&
-                                msg.role == "assistant"
+                                msg.role == "assistant",
+                            isModelLoading = isModelLoading
                         )
                     }
                 }
@@ -632,7 +701,8 @@ fun OfflineChatScreen(
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessageEntity,
-    isStreamingThis: Boolean
+    isStreamingThis: Boolean,
+    isModelLoading: Boolean
 ) {
     val isUser = message.role == "user"
 
@@ -678,7 +748,13 @@ private fun ChatMessageBubble(
                 }
 
                 Text(
-                    text = if (message.content.isEmpty() && isStreamingThis) "Thinking locally…" else message.content,
+                    text = when {
+                        message.content.isEmpty() && isStreamingThis && isModelLoading ->
+                            "Loading GGUF weights into RAM…"
+                        message.content.isEmpty() && isStreamingThis ->
+                            "Generating locally…"
+                        else -> message.content
+                    },
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )

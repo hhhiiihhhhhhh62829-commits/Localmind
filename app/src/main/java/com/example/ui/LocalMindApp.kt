@@ -23,6 +23,7 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -86,6 +87,8 @@ fun LocalMindApp(
     val storageWarning by viewModel.storageWarning.collectAsStateWithLifecycle()
     val isImportingFile by viewModel.isImportingFile.collectAsStateWithLifecycle()
     val importFeedback by viewModel.importFeedback.collectAsStateWithLifecycle()
+    val isModelLoading by viewModel.isModelLoading.collectAsStateWithLifecycle()
+    val modelLoadError by viewModel.modelLoadError.collectAsStateWithLifecycle()
 
     var showSettingsSheet by remember { mutableStateOf(false) }
 
@@ -247,14 +250,20 @@ fun LocalMindApp(
                     }
 
                     composable(LocalMindRoutes.CHAT) {
+                        LaunchedEffect(Unit) {
+                            viewModel.ensureReadyForChat()
+                        }
                         OfflineChatScreen(
                             activeModelSpec = activeModelSpec,
                             isDownloadedModelLoaded = loadedModel != null,
+                            isModelLoading = isModelLoading,
+                            modelError = modelLoadError,
                             downloadedModels = downloadedModels,
                             threads = threads,
                             activeThreadId = activeThreadId,
                             messages = messages,
                             liveMetrics = liveGeneration,
+                            onDismissModelError = { viewModel.dismissModelError() },
                             onSelectModel = { viewModel.loadDownloadedModel(it) },
                             onActivatePreviewEngine = { viewModel.activatePreviewEngine() },
                             onGoToModelHub = { navigateToTab(LocalMindRoutes.MODELS) },

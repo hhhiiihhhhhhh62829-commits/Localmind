@@ -359,6 +359,9 @@ class LocalMindRepository(
     suspend fun getModelRecord(modelId: String): DownloadedModelEntity? =
         modelDao.getById(modelId)
 
+    suspend fun getLoadedModelOnce(): DownloadedModelEntity? =
+        modelDao.getLoadedModelOnce()
+
     suspend fun setLoadedModel(modelId: String) {
         modelDao.setLoadedModel(modelId)
     }

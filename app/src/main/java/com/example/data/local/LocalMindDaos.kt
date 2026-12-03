@@ -17,6 +17,9 @@ interface ModelDao {
     @Query("SELECT * FROM downloaded_models WHERE isLoaded = 1 LIMIT 1")
     fun observeLoadedModel(): Flow<DownloadedModelEntity?>
 
+    @Query("SELECT * FROM downloaded_models WHERE isLoaded = 1 LIMIT 1")
+    suspend fun getLoadedModelOnce(): DownloadedModelEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: DownloadedModelEntity)
 

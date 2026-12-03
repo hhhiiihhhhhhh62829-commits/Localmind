@@ -95,10 +95,12 @@ fun CompatibilityBadge(
 fun OfflineStatusBadge(
     isOfflineReady: Boolean,
     isPreviewMode: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isLoading: Boolean = false
 ) {
     val bgColor by animateColorAsState(
         targetValue = when {
+            isLoading -> EmeraldContainer.copy(alpha = 0.5f)
             isOfflineReady -> EmeraldContainer.copy(alpha = 0.75f)
             isPreviewMode -> AmberContainer.copy(alpha = 0.75f)
             else -> ObsidianElevated
@@ -106,16 +108,19 @@ fun OfflineStatusBadge(
         label = "status_bg"
     )
     val dotColor = when {
+        isLoading -> Emerald400
         isOfflineReady -> Emerald500
         isPreviewMode -> Amber400
         else -> TextMuted
     }
     val textColor = when {
+        isLoading -> Emerald400
         isOfflineReady -> Emerald400
         isPreviewMode -> Amber400
         else -> TextMuted
     }
     val label = when {
+        isLoading -> "Loading GGUF…"
         isOfflineReady -> "Offline Ready"
         isPreviewMode -> "Preview Engine"
         else -> "No Model"

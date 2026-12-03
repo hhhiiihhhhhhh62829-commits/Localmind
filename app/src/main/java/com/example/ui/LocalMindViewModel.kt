@@ -19,18 +19,23 @@ import com.example.services.DownloadStartResult
 import com.example.services.LocalLlmService
 import com.example.services.ModelDownloadManager
 import com.example.services.TokenStreamEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class LiveGenerationMetrics(
     val isGenerating: Boolean = false,
@@ -45,6 +50,14 @@ data class StorageWarningBanner(
     val availableMb: Long
 )
 
+private data class StreamingOverlay(
+    val messageId: Long,
+    val content: String,
+    val tokenCount: Int,
+    val tokensPerSec: Float,
+    val memoryUsageMb: Float
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class LocalMindViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -52,7 +65,7 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     private val database = LocalMindDatabase.getInstance(application)
     private val repository = LocalMindRepository(application, database, hardwareMonitor)
     private val downloadManager = ModelDownloadManager(repository, hardwareMonitor)
-    private val llmService = LocalLlmService(hardwareMonitor)
+    private val llmService = LocalLlmService(application, hardwareMonitor)
 
     private val _hardwareInfo = MutableStateFlow(hardwareMonitor.captureSnapshot())
     val hardwareInfo: StateFlow<DeviceHardwareInfo> = _hardwareInfo.asStateFlow()
@@ -66,6 +79,12 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     private val _liveGeneration = MutableStateFlow(LiveGenerationMetrics())
     val liveGeneration: StateFlow<LiveGenerationMetrics> = _liveGeneration.asStateFlow()
 
+    private val _isModelLoading = MutableStateFlow(false)
+    val isModelLoading: StateFlow<Boolean> = _isModelLoading.asStateFlow()
+
+    private val _modelLoadError = MutableStateFlow<String?>(null)
+    val modelLoadError: StateFlow<String?> = _modelLoadError.asStateFlow()
+
     private val _selectedHubFilter = MutableStateFlow("All")
     val selectedHubFilter: StateFlow<String> = _selectedHubFilter.asStateFlow()
 
@@ -78,7 +97,11 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     private val _importFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
     val importFeedback: StateFlow<Pair<Boolean, String>?> = _importFeedback.asStateFlow()
 
+    private val _streamingOverlay = MutableStateFlow<StreamingOverlay?>(null)
+
     private var generationJob: Job? = null
+    private val loadMutex = Mutex()
+    private var loadedNativeKey: String? = null
 
     val onboardingCompleted: StateFlow<Boolean> = repository.onboardingCompleted
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -104,7 +127,7 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val loadedModel: StateFlow<ModelDownloadState?> = repository.loadedModel
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val activeChatModelSpec: StateFlow<ModelSpec?> = combine(
         loadedModel,
@@ -127,12 +150,33 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val activeMessages: StateFlow<List<ChatMessageEntity>> = activeThreadId
+    private val dbActiveMessages = activeThreadId
         .flatMapLatest { threadId ->
             if (threadId == null) flowOf(emptyList())
             else repository.observeMessages(threadId)
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeMessages: StateFlow<List<ChatMessageEntity>> = combine(
+        dbActiveMessages,
+        _streamingOverlay
+    ) { messages, overlay ->
+        if (overlay == null) {
+            messages
+        } else {
+            messages.map { msg ->
+                if (msg.id == overlay.messageId) {
+                    msg.copy(
+                        content = overlay.content,
+                        tokenCount = overlay.tokenCount,
+                        tokensPerSec = overlay.tokensPerSec,
+                        memoryUsageMb = overlay.memoryUsageMb
+                    )
+                } else {
+                    msg
+                }
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val settings: StateFlow<InferenceSettingsEntity> = repository.settings
         .stateIn(
@@ -154,7 +198,86 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         viewModelScope.launch {
             repository.ensureSettingsInitialized()
+            if (repository.getLoadedModelOnce() == null && _previewModelSpec.value == null) {
+                val firstCompleted = repository.modelStates.first()
+                    .firstOrNull { it.status == DownloadStatus.COMPLETED && !it.localFilePath.isNullOrBlank() }
+                if (firstCompleted != null) {
+                    repository.setLoadedModel(firstCompleted.spec.id)
+                }
+            }
+            repository.loadedModel.collectLatest { loaded ->
+                if (loaded != null && !loaded.localFilePath.isNullOrBlank()) {
+                    _previewModelSpec.value = null
+                    ensureNativeContextLoaded(loaded, repository.ensureSettingsInitialized())
+                } else if (_previewModelSpec.value == null) {
+                    loadMutex.withLock {
+                        loadedNativeKey = null
+                        llmService.releaseContext()
+                    }
+                }
+            }
         }
+    }
+
+    private suspend fun ensureNativeContextLoaded(
+        state: ModelDownloadState,
+        currentSettings: InferenceSettingsEntity
+    ): Result<Unit> = loadMutex.withLock {
+        val path = state.localFilePath.orEmpty()
+        val key = "${state.spec.id}|$path|${currentSettings.contextWindow}|${currentSettings.threads}"
+        if (loadedNativeKey == key) {
+            return@withLock Result.success(Unit)
+        }
+
+        _isModelLoading.value = true
+        _modelLoadError.value = null
+        return@withLock try {
+            val result = llmService.loadModelContext(
+                modelPath = path,
+                spec = state.spec,
+                contextWindow = currentSettings.contextWindow,
+                threads = currentSettings.threads
+            )
+            result.fold(
+                onSuccess = { info ->
+                    loadedNativeKey = key
+                    _liveGeneration.update {
+                        it.copy(memoryUsageMb = info.estimatedMemoryMb)
+                    }
+                    Result.success(Unit)
+                },
+                onFailure = { err ->
+                    loadedNativeKey = null
+                    val msg = err.localizedMessage ?: "Failed to load ${state.spec.name}."
+                    _modelLoadError.value = msg
+                    Result.failure(err)
+                }
+            )
+        } finally {
+            _isModelLoading.value = false
+        }
+    }
+
+    fun ensureReadyForChat() {
+        viewModelScope.launch {
+            val currentLoaded = repository.getLoadedModelOnce()
+            if (currentLoaded == null && _previewModelSpec.value == null) {
+                val firstCompleted = repository.modelStates.first()
+                    .firstOrNull { it.status == DownloadStatus.COMPLETED && !it.localFilePath.isNullOrBlank() }
+                if (firstCompleted != null) {
+                    repository.setLoadedModel(firstCompleted.spec.id)
+                }
+            } else {
+                val loadedState = loadedModel.value
+                if (loadedState != null && !loadedState.localFilePath.isNullOrBlank()) {
+                    ensureNativeContextLoaded(loadedState, repository.ensureSettingsInitialized())
+                }
+            }
+        }
+    }
+
+    fun dismissModelError() {
+        _modelLoadError.value = null
     }
 
     fun refreshHardware() {
@@ -207,6 +330,9 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
             _isImportingFile.value = false
             result.onSuccess { spec ->
                 refreshHardware()
+                if (repository.getLoadedModelOnce() == null) {
+                    repository.setLoadedModel(spec.id)
+                }
                 _importFeedback.value = true to "Imported ${spec.name} (${spec.fileSizeMb} MB) from file manager."
             }.onFailure { err ->
                 _importFeedback.value = false to (err.localizedMessage ?: "Failed to import GGUF file.")
@@ -237,7 +363,11 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     fun deleteModel(spec: ModelSpec) {
         viewModelScope.launch {
             if (loadedModel.value?.spec?.id == spec.id) {
-                llmService.releaseContext()
+                stopGeneration()
+                loadMutex.withLock {
+                    loadedNativeKey = null
+                    llmService.releaseContext()
+                }
             }
             downloadManager.deleteModel(spec)
             refreshHardware()
@@ -247,25 +377,23 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     fun loadDownloadedModel(state: ModelDownloadState) {
         if (state.status != DownloadStatus.COMPLETED) return
         viewModelScope.launch {
+            stopGeneration()
             val currentSettings = repository.ensureSettingsInitialized()
-            repository.setLoadedModel(state.spec.id)
             _previewModelSpec.value = null
-            val info = llmService.loadModelContext(
-                modelPath = state.localFilePath.orEmpty(),
-                spec = state.spec,
-                contextWindow = currentSettings.contextWindow,
-                threads = currentSettings.threads
-            ).getOrNull()
-            _liveGeneration.update {
-                it.copy(memoryUsageMb = info?.estimatedMemoryMb ?: state.spec.fileSizeMb.toFloat())
-            }
+            repository.setLoadedModel(state.spec.id)
+            ensureNativeContextLoaded(state, currentSettings)
         }
     }
 
     fun activatePreviewEngine(spec: ModelSpec = ModelCatalog.curatedModels.first()) {
         viewModelScope.launch {
+            stopGeneration()
             val currentSettings = repository.ensureSettingsInitialized()
             repository.clearLoadedModel()
+            loadMutex.withLock {
+                loadedNativeKey = null
+            }
+            _modelLoadError.value = null
             _previewModelSpec.value = spec
             val info = llmService.loadModelContext(
                 modelPath = "",
@@ -311,10 +439,13 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
         if (trimmed.isEmpty() || _liveGeneration.value.isGenerating) return
 
         val spec = activeChatModelSpec.value ?: return
+        val currentLoaded = loadedModel.value
+        val isPreview = _previewModelSpec.value != null && currentLoaded == null
 
         generationJob = viewModelScope.launch {
             val now = System.currentTimeMillis()
             val currentSettings = repository.ensureSettingsInitialized()
+            _modelLoadError.value = null
 
             var threadId = activeThreadId.value
             if (threadId == null) {
@@ -361,7 +492,31 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
                 memoryUsageMb = _liveGeneration.value.memoryUsageMb
             )
 
+            var lastAccumulated = ""
+            var lastTokenCount = 0
+            var lastTps = 0f
+            var lastMem = _liveGeneration.value.memoryUsageMb
+            var lastDbWriteMs = 0L
+            var terminalHandled = false
+
             try {
+                if (!isPreview && currentLoaded != null) {
+                    val loadResult = ensureNativeContextLoaded(currentLoaded, currentSettings)
+                    if (loadResult.isFailure) {
+                        val errMsg = loadResult.exceptionOrNull()?.localizedMessage
+                            ?: "Could not load ${spec.name} into memory."
+                        terminalHandled = true
+                        repository.updateMessageStream(
+                            messageId = assistantMessageId,
+                            content = "⚠️ $errMsg",
+                            tokensPerSec = 0f,
+                            tokenCount = 0,
+                            memoryUsageMb = 0f
+                        )
+                        return@launch
+                    }
+                }
+
                 llmService.streamCompletion(
                     prompt = trimmed,
                     history = history,
@@ -370,21 +525,41 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
                 ).collect { event ->
                     when (event) {
                         is TokenStreamEvent.Token -> {
+                            lastAccumulated = event.accumulatedText
+                            lastTokenCount = event.tokenCount
+                            lastTps = event.tokensPerSec
+                            lastMem = event.memoryUsageMb
+
                             _liveGeneration.value = LiveGenerationMetrics(
                                 isGenerating = true,
                                 tokensPerSec = event.tokensPerSec,
                                 tokenCount = event.tokenCount,
                                 memoryUsageMb = event.memoryUsageMb
                             )
-                            repository.updateMessageStream(
+                            _streamingOverlay.value = StreamingOverlay(
                                 messageId = assistantMessageId,
                                 content = event.accumulatedText,
-                                tokensPerSec = event.tokensPerSec,
                                 tokenCount = event.tokenCount,
+                                tokensPerSec = event.tokensPerSec,
                                 memoryUsageMb = event.memoryUsageMb
                             )
+
+                            val elapsed = System.currentTimeMillis() - lastDbWriteMs
+                            if (elapsed >= 250L) {
+                                lastDbWriteMs = System.currentTimeMillis()
+                                repository.updateMessageStream(
+                                    messageId = assistantMessageId,
+                                    content = event.accumulatedText,
+                                    tokensPerSec = event.tokensPerSec,
+                                    tokenCount = event.tokenCount,
+                                    memoryUsageMb = event.memoryUsageMb
+                                )
+                            }
                         }
+
                         is TokenStreamEvent.Completed -> {
+                            terminalHandled = true
+                            _streamingOverlay.value = null
                             _liveGeneration.value = LiveGenerationMetrics(
                                 isGenerating = false,
                                 tokensPerSec = event.tokensPerSec,
@@ -399,9 +574,58 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
                                 memoryUsageMb = event.memoryUsageMb
                             )
                         }
+
+                        is TokenStreamEvent.Error -> {
+                            terminalHandled = true
+                            _streamingOverlay.value = null
+                            _modelLoadError.value = event.message
+                            val persistedText = if (lastAccumulated.isNotBlank()) {
+                                lastAccumulated
+                            } else {
+                                "⚠️ ${event.message}"
+                            }
+                            _liveGeneration.value = LiveGenerationMetrics(
+                                isGenerating = false,
+                                tokensPerSec = lastTps,
+                                tokenCount = lastTokenCount,
+                                memoryUsageMb = lastMem
+                            )
+                            repository.updateMessageStream(
+                                messageId = assistantMessageId,
+                                content = persistedText,
+                                tokensPerSec = lastTps,
+                                tokenCount = lastTokenCount,
+                                memoryUsageMb = lastMem
+                            )
+                        }
                     }
                 }
+            } catch (ce: CancellationException) {
+                if (!terminalHandled) {
+                    val savedText = lastAccumulated.ifBlank { "(Generation stopped)" }
+                    repository.updateMessageStream(
+                        messageId = assistantMessageId,
+                        content = savedText,
+                        tokensPerSec = lastTps,
+                        tokenCount = lastTokenCount,
+                        memoryUsageMb = lastMem
+                    )
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (!terminalHandled) {
+                    val msg = t.localizedMessage ?: "Inference failed unexpectedly."
+                    _modelLoadError.value = msg
+                    repository.updateMessageStream(
+                        messageId = assistantMessageId,
+                        content = lastAccumulated.ifBlank { "⚠️ $msg" },
+                        tokensPerSec = lastTps,
+                        tokenCount = lastTokenCount,
+                        memoryUsageMb = lastMem
+                    )
+                }
             } finally {
+                _streamingOverlay.value = null
                 _liveGeneration.update { it.copy(isGenerating = false) }
             }
         }
@@ -410,19 +634,28 @@ class LocalMindViewModel(application: Application) : AndroidViewModel(applicatio
     fun stopGeneration() {
         generationJob?.cancel()
         generationJob = null
+        _streamingOverlay.value = null
         _liveGeneration.update { it.copy(isGenerating = false) }
     }
 
     fun updateSettings(updated: InferenceSettingsEntity) {
         viewModelScope.launch {
             repository.saveSettings(updated)
+            val loaded = loadedModel.value
+            if (loaded != null && !_liveGeneration.value.isGenerating) {
+                ensureNativeContextLoaded(loaded, updated)
+            }
         }
     }
 
     fun resetSettingsToRecommended() {
         viewModelScope.launch {
-            repository.resetSettingsToRecommended()
+            val updated = repository.resetSettingsToRecommended()
             refreshHardware()
+            val loaded = loadedModel.value
+            if (loaded != null && !_liveGeneration.value.isGenerating) {
+                ensureNativeContextLoaded(loaded, updated)
+            }
         }
     }
 }

@@ -1,25 +1,33 @@
 package com.example.services
 
+import android.content.Context
+import android.net.Uri
+import android.os.ParcelFileDescriptor
 import com.example.data.hardware.HardwareMonitor
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.InferenceSettingsEntity
 import com.example.domain.ModelSpec
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.nehuatl.llamacpp.LlamaAndroid
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.random.Random
 
-/**
- * Native binding contract mirroring llama.cpp / llama.rn context lifecycle.
- * Drop in a JNI implementation backed by libllama.so without changing callers.
- */
 interface LlamaNativeBridge {
     suspend fun loadModelContext(
         modelPath: String,
@@ -42,7 +50,8 @@ data class GgufContextInfo(
     val modelId: String,
     val isValidGgufHeader: Boolean,
     val ggufVersion: Int,
-    val estimatedMemoryMb: Float
+    val estimatedMemoryMb: Float,
+    val isNativeEngineActive: Boolean
 )
 
 sealed interface TokenStreamEvent {
@@ -59,6 +68,10 @@ sealed interface TokenStreamEvent {
         val tokenCount: Int,
         val tokensPerSec: Float,
         val memoryUsageMb: Float
+    ) : TokenStreamEvent
+
+    data class Error(
+        val message: String
     ) : TokenStreamEvent
 }
 
@@ -83,40 +96,115 @@ object GgufHeaderInspector {
 }
 
 /**
- * LocalMind modular inference service wrapping the native bridge interface
- * with an offline deterministic/adaptive streaming engine fallback so all UI flows
- * and inference settings can be tested immediately on-device or in emulator previews.
+ * Real native llama.cpp inference service backed by org.nehuatl.llamacpp.LlamaAndroid
+ * for all downloaded/imported GGUF models, with a lightweight preview fallback
+ * when no local GGUF file path is provided (Preview Engine mode).
  */
 class LocalLlmService(
+    private val context: Context,
     private val hardwareMonitor: HardwareMonitor
 ) : LlamaNativeBridge {
 
-    private var activeContext: GgufContextInfo? = null
+    private val llamaAndroid = LlamaAndroid(context.contentResolver)
+    private var activeContextId: Int? = null
+    private var activeContextInfo: GgufContextInfo? = null
+    private var activeModelPath: String? = null
+    private val tokenListenerRef = AtomicReference<((String) -> Unit)?>(null)
 
     override suspend fun loadModelContext(
         modelPath: String,
         spec: ModelSpec,
         contextWindow: Int,
         threads: Int
-    ): Result<GgufContextInfo> {
-        val (validGguf, version) = GgufHeaderInspector.inspect(modelPath)
+    ): Result<GgufContextInfo> = withContext(Dispatchers.IO) {
+        releaseContext()
+
         val kvCacheMb = (contextWindow / 1024f) * when (spec.parameters) {
             "360M" -> 42f
             "1.5B" -> 115f
             "2B" -> 148f
             "3B" -> 196f
             "3.8B" -> 230f
-            else -> 360f
+            else -> 320f
         }
-        val weightsMb = spec.fileSizeMb.toFloat() * 1.08f
-        val info = GgufContextInfo(
-            modelId = spec.id,
-            isValidGgufHeader = validGguf,
-            ggufVersion = if (validGguf) version else 3,
-            estimatedMemoryMb = weightsMb + kvCacheMb
-        )
-        activeContext = info
-        return Result.success(info)
+        val weightsMb = spec.fileSizeMb.coerceAtLeast(100L).toFloat() * 1.08f
+
+        // Preview-only mode when no real file path is given
+        if (modelPath.isBlank()) {
+            val previewInfo = GgufContextInfo(
+                modelId = spec.id,
+                isValidGgufHeader = false,
+                ggufVersion = 3,
+                estimatedMemoryMb = weightsMb + kvCacheMb,
+                isNativeEngineActive = false
+            )
+            activeContextInfo = previewInfo
+            activeModelPath = null
+            return@withContext Result.success(previewInfo)
+        }
+
+        val file = File(modelPath)
+        if (!file.exists() || file.length() < 1024L) {
+            return@withContext Result.failure(
+                IllegalStateException("Model file not found or incomplete on disk.")
+            )
+        }
+
+        val (validGguf, version) = GgufHeaderInspector.inspect(modelPath)
+        if (!validGguf) {
+            return@withContext Result.failure(
+                IllegalStateException("File is not a valid GGUF model (missing GGUF header). Please delete and re-download.")
+            )
+        }
+
+        var pfd: ParcelFileDescriptor? = null
+        try {
+            val fileUri = Uri.fromFile(file)
+            pfd = context.contentResolver.openFileDescriptor(fileUri, "r")
+                ?: throw IllegalStateException("Cannot open file descriptor for ${file.name}")
+
+            val engineParams = mapOf<String, Any>(
+                "model" to fileUri.toString(),
+                "model_fd" to pfd.detachFd(),
+                "n_ctx" to contextWindow.coerceIn(512, 8192),
+                "n_threads" to threads.coerceIn(1, 8),
+                "n_gpu_layers" to 0,
+                "use_mmap" to true,
+                "use_mlock" to false,
+                "embedding" to false
+            )
+
+            val result = llamaAndroid.startEngine(engineParams) { token ->
+                tokenListenerRef.get()?.invoke(token)
+            }
+
+            val contextId = (result?.get("contextId") as? Number)?.toInt()
+                ?: throw IllegalStateException(
+                    (result?.get("error") as? String) ?: "Failed to initialize native llama.cpp context."
+                )
+
+            activeContextId = contextId
+            activeModelPath = modelPath
+            val info = GgufContextInfo(
+                modelId = spec.id,
+                isValidGgufHeader = true,
+                ggufVersion = version,
+                estimatedMemoryMb = weightsMb + kvCacheMb,
+                isNativeEngineActive = true
+            )
+            activeContextInfo = info
+            Result.success(info)
+        } catch (t: Throwable) {
+            runCatching { pfd?.close() }
+            activeContextId = null
+            activeContextInfo = null
+            activeModelPath = null
+            Result.failure(
+                IllegalStateException(
+                    t.localizedMessage ?: "Failed to load GGUF model into memory. Try a smaller model."
+                )
+            )
+        }
     }
 
     override fun streamCompletion(
@@ -124,9 +212,247 @@ class LocalLlmService(
         history: List<ChatMessageEntity>,
         spec: ModelSpec,
         settings: InferenceSettingsEntity
+    ): Flow<TokenStreamEvent> {
+        val ctxId = activeContextId
+        val info = activeContextInfo
+        if (ctxId != null && info?.isNativeEngineActive == true) {
+            return streamNativeCompletion(ctxId, prompt, history, spec, settings)
+        }
+        return streamPreviewFallback(prompt, history, spec, settings)
+    }
+
+    private fun streamNativeCompletion(
+        contextId: Int,
+        prompt: String,
+        history: List<ChatMessageEntity>,
+        spec: ModelSpec,
+        settings: InferenceSettingsEntity
+    ): Flow<TokenStreamEvent> = callbackFlow {
+        val baseMemoryMb = activeContextInfo?.estimatedMemoryMb
+            ?: (spec.fileSizeMb.toFloat() * 1.08f + (settings.contextWindow / 1024f) * 120f)
+
+        val buffer = StringBuilder()
+        var tokenCount = 0
+        val startNs = System.nanoTime()
+
+        tokenListenerRef.set { delta ->
+            if (delta.isNotEmpty()) {
+                buffer.append(delta)
+                tokenCount += 1
+                val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0f).coerceAtLeast(0.05f)
+                val tps = tokenCount / elapsedSec
+                val memMb = baseMemoryMb + (tokenCount * 0.04f)
+                trySend(
+                    TokenStreamEvent.Token(
+                        delta = delta,
+                        accumulatedText = buffer.toString(),
+                        tokenCount = tokenCount,
+                        tokensPerSec = tps,
+                        memoryUsageMb = memMb
+                    )
+                )
+            }
+        }
+
+        val job = launch(Dispatchers.IO) {
+            try {
+                val formattedPrompt = buildFormattedChatPrompt(
+                    contextId = contextId,
+                    prompt = prompt,
+                    history = history,
+                    spec = spec,
+                    settings = settings
+                )
+
+                val completionParams = mapOf<String, Any>(
+                    "prompt" to formattedPrompt,
+                    "temperature" to settings.temperature.toDouble(),
+                    "n_predict" to settings.maxTokens.coerceIn(64, 4096),
+                    "n_threads" to settings.threads.coerceIn(1, 8),
+                    "top_k" to 40,
+                    "top_p" to 0.95,
+                    "min_p" to 0.05,
+                    "penalty_repeat" to 1.1,
+                    "emit_partial_completion" to true,
+                    "stop" to listOf(
+                        "<|im_end|>",
+                        "<|endoftext|>",
+                        "<|eot_id|>",
+                        "<end_of_turn>",
+                        "<|end|>",
+                        "</s>",
+                        "\nUser:",
+                        "\nuser:"
+                    )
+                )
+
+                val result = llamaAndroid.launchCompletion(contextId, completionParams)
+                val errorText = result?.get("error") as? String
+                if (!errorText.isNullOrBlank()) {
+                    trySend(TokenStreamEvent.Error(errorText))
+                } else {
+                    val resultText = (result?.get("text") as? String).orEmpty()
+                    val finalText = if (buffer.isNotEmpty()) buffer.toString() else resultText
+                    val finalClean = cleanTrailingStopTokens(finalText)
+                    val totalElapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0f).coerceAtLeast(0.05f)
+                    val finalTokens = max(tokenCount, finalClean.split(Regex("\\s+")).size)
+                    val finalTps = finalTokens / totalElapsedSec
+                    val finalMem = baseMemoryMb + (finalTokens * 0.04f)
+
+                    if (finalClean.isBlank()) {
+                        trySend(
+                            TokenStreamEvent.Error(
+                                "Model returned an empty completion. Try increasing Max Output Tokens or starting a new chat."
+                            )
+                        )
+                    } else {
+                        trySend(
+                            TokenStreamEvent.Completed(
+                                fullText = finalClean,
+                                tokenCount = finalTokens,
+                                tokensPerSec = finalTps,
+                                memoryUsageMb = finalMem
+                            )
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                if (buffer.isNotEmpty()) {
+                    val totalElapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0f).coerceAtLeast(0.05f)
+                    trySend(
+                        TokenStreamEvent.Completed(
+                            fullText = cleanTrailingStopTokens(buffer.toString()),
+                            tokenCount = tokenCount,
+                            tokensPerSec = tokenCount / totalElapsedSec,
+                            memoryUsageMb = baseMemoryMb + (tokenCount * 0.04f)
+                        )
+                    )
+                } else {
+                    trySend(
+                        TokenStreamEvent.Error(
+                            t.localizedMessage ?: "Native inference failed while generating response."
+                        )
+                    )
+                }
+            } finally {
+                tokenListenerRef.set(null)
+                close()
+            }
+        }
+
+        awaitClose {
+            tokenListenerRef.set(null)
+            job.cancel()
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching { llamaAndroid.stopCompletion(contextId) }
+            }
+        }
+    }.buffer(Channel.UNLIMITED)
+
+    private suspend fun buildFormattedChatPrompt(
+        contextId: Int,
+        prompt: String,
+        history: List<ChatMessageEntity>,
+        spec: ModelSpec,
+        settings: InferenceSettingsEntity
+    ): String {
+        val recentHistory = history
+            .filter { it.content.isNotBlank() }
+            .takeLast(12)
+
+        val chatMessages = buildList<Map<String, Any>> {
+            val supportsSystem = !spec.family.contains("Gemma", ignoreCase = true)
+            if (settings.systemPrompt.isNotBlank() && supportsSystem) {
+                add(mapOf("role" to "system", "content" to settings.systemPrompt.trim()))
+            }
+
+            recentHistory.forEachIndexed { index, msg ->
+                val isCurrentUserMsg = index == recentHistory.lastIndex &&
+                    msg.role == "user" &&
+                    msg.content.trim() == prompt.trim()
+                if (!isCurrentUserMsg) {
+                    val content = if (!supportsSystem && index == 0 && settings.systemPrompt.isNotBlank() && msg.role == "user") {
+                        "${settings.systemPrompt.trim()}\n\n${msg.content}"
+                    } else {
+                        msg.content
+                    }
+                    add(mapOf("role" to msg.role, "content" to content))
+                }
+            }
+
+            val finalUserContent = if (!supportsSystem && recentHistory.isEmpty() && settings.systemPrompt.isNotBlank()) {
+                "${settings.systemPrompt.trim()}\n\n$prompt"
+            } else {
+                prompt
+            }
+            add(mapOf("role" to "user", "content" to finalUserContent))
+        }
+
+        val nativeFormatted = runCatching {
+            llamaAndroid.getFormattedChat(contextId, chatMessages, "").firstOrNull()
+        }.getOrNull()
+
+        if (!nativeFormatted.isNullOrBlank()) {
+            return nativeFormatted
+        }
+
+        // Fallback ChatML / Gemma / Llama-3 formatting if GGUF omits chat_template
+        return when {
+            spec.family.contains("Gemma", ignoreCase = true) -> {
+                buildString {
+                    chatMessages.forEach { msg ->
+                        val role = if (msg["role"] == "assistant") "model" else "user"
+                        append("<start_of_turn>$role\n${msg["content"]}<end_of_turn>\n")
+                    }
+                    append("<start_of_turn>model\n")
+                }
+            }
+            spec.family.contains("Llama", ignoreCase = true) -> {
+                buildString {
+                    append("<|begin_of_text|>")
+                    chatMessages.forEach { msg ->
+                        append("<|start_header_id|>${msg["role"]}<|end_header_id|>\n\n${msg["content"]}<|eot_id|>")
+                    }
+                    append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+                }
+            }
+            else -> {
+                buildString {
+                    chatMessages.forEach { msg ->
+                        append("<|im_start|>${msg["role"]}\n${msg["content"]}<|im_end|>\n")
+                    }
+                    append("<|im_start|>assistant\n")
+                }
+            }
+        }
+    }
+
+    private fun cleanTrailingStopTokens(text: String): String {
+        var cleaned = text.trimEnd()
+        val stops = listOf(
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<end_of_turn>",
+            "<|end|>",
+            "</s>"
+        )
+        for (stop in stops) {
+            if (cleaned.endsWith(stop)) {
+                cleaned = cleaned.removeSuffix(stop).trimEnd()
+            }
+        }
+        return cleaned
+    }
+
+    private fun streamPreviewFallback(
+        prompt: String,
+        history: List<ChatMessageEntity>,
+        spec: ModelSpec,
+        settings: InferenceSettingsEntity
     ): Flow<TokenStreamEvent> = flow {
         val hardware = hardwareMonitor.captureSnapshot()
-        val baseMemoryMb = activeContext?.estimatedMemoryMb
+        val baseMemoryMb = activeContextInfo?.estimatedMemoryMb
             ?: (spec.fileSizeMb.toFloat() * 1.08f + (settings.contextWindow / 1024f) * 120f)
 
         val baseTokensPerSec = when (spec.parameters) {
@@ -138,57 +464,51 @@ class LocalLlmService(
             else -> 5.1f
         } * (hardware.cpuCores.coerceIn(2, 8) / 6.0f).coerceIn(0.65f, 1.35f)
 
-        val responseText = buildContextualLocalResponse(
-            prompt = prompt,
-            history = history,
-            spec = spec,
-            settings = settings,
-            totalRamGb = hardware.totalRamGb
-        )
-
+        val responseText = buildPreviewMessage(prompt, spec, settings)
         val tokens = tokenizeForStreaming(responseText).take(settings.maxTokens.coerceAtLeast(32))
         val buffer = StringBuilder()
         val startNs = System.nanoTime()
 
         tokens.forEachIndexed { index, token ->
-            val targetDelayMs = (1000f / baseTokensPerSec).toLong().coerceIn(18L, 140L)
-            val jitterMs = Random.nextLong(-6L, 10L)
-            delay(max(12L, targetDelayMs + jitterMs))
+            val targetDelayMs = (1000f / baseTokensPerSec).toLong().coerceIn(18L, 120L)
+            delay(max(12L, targetDelayMs + Random.nextLong(-5L, 8L)))
 
             buffer.append(token)
             val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0f).coerceAtLeast(0.05f)
             val count = index + 1
-            val currentTps = count / elapsedSec
-            val memWithKv = baseMemoryMb + (count * 0.04f)
-
             emit(
                 TokenStreamEvent.Token(
                     delta = token,
                     accumulatedText = buffer.toString(),
                     tokenCount = count,
-                    tokensPerSec = currentTps,
-                    memoryUsageMb = memWithKv
+                    tokensPerSec = count / elapsedSec,
+                    memoryUsageMb = baseMemoryMb + (count * 0.04f)
                 )
             )
         }
 
         val totalElapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0f).coerceAtLeast(0.05f)
         val finalCount = tokens.size
-        val finalTps = finalCount / totalElapsedSec
-        val finalMemory = baseMemoryMb + (finalCount * 0.04f)
-
         emit(
             TokenStreamEvent.Completed(
                 fullText = buffer.toString(),
                 tokenCount = finalCount,
-                tokensPerSec = finalTps,
-                memoryUsageMb = finalMemory
+                tokensPerSec = finalCount / totalElapsedSec,
+                memoryUsageMb = baseMemoryMb + (finalCount * 0.04f)
             )
         )
     }.flowOn(Dispatchers.Default)
 
-    override suspend fun releaseContext() {
-        activeContext = null
+    override suspend fun releaseContext() = withContext(Dispatchers.IO) {
+        val oldId = activeContextId
+        activeContextId = null
+        activeContextInfo = null
+        activeModelPath = null
+        tokenListenerRef.set(null)
+        if (oldId != null) {
+            runCatching { llamaAndroid.stopCompletion(oldId) }
+            runCatching { llamaAndroid.releaseContext(oldId) }
+        }
     }
 
     private fun tokenizeForStreaming(text: String): List<String> {
@@ -200,97 +520,17 @@ class LocalLlmService(
         return if (result.isEmpty()) listOf(text) else result
     }
 
-    private fun buildContextualLocalResponse(
+    private fun buildPreviewMessage(
         prompt: String,
-        history: List<ChatMessageEntity>,
         spec: ModelSpec,
-        settings: InferenceSettingsEntity,
-        totalRamGb: Float
+        settings: InferenceSettingsEntity
     ): String {
-        val lower = prompt.lowercase()
-        val tempMode = when {
-            settings.temperature <= 0.35f -> "deterministic (temp ${"%.2f".format(settings.temperature)})"
-            settings.temperature >= 0.95f -> "creative (temp ${"%.2f".format(settings.temperature)})"
-            else -> "balanced (temp ${"%.2f".format(settings.temperature)})"
-        }
-        val isConcisePrompt = settings.systemPrompt.contains("concise", ignoreCase = true)
+        return """
+            [Preview Engine — No GGUF Weights Loaded]
 
-        return when {
-            "code" in lower || "kotlin" in lower || "python" in lower || "function" in lower || "algorithm" in lower -> {
-                """
-                Running locally on **${spec.name}** (${spec.quantization}) in $tempMode mode:
+            You asked: "${prompt.trim().take(120)}"
 
-                ```kotlin
-                fun binarySearch(sorted: IntArray, target: Int): Int {
-                    var left = 0
-                    var right = sorted.lastIndex
-                    while (left <= right) {
-                        val mid = left + (right - left) / 2
-                        when {
-                            sorted[mid] == target -> return mid
-                            sorted[mid] < target -> left = mid + 1
-                            else -> right = mid - 1
-                        }
-                    }
-                    return -1
-                }
-                ```
-
-                • Time complexity: `O(log n)` with zero extra heap allocation (`O(1)` space).
-                • Context budget used: ${history.size + 1} turns inside `${settings.contextWindow}` tokens.
-                """.trimIndent()
-            }
-
-            "summarize" in lower || "summary" in lower || "tldr" in lower -> {
-                """
-                Here is a private on-device synthesis from **${spec.name}**:
-
-                1. **Zero Network Exposure:** Every prompt and KV-cache state remains inside your device's local memory (${"%.1f".format(totalRamGb)} GB system pool).
-                2. **Quantized Efficiency:** Using `${spec.quantization}` keeps tensor weights compact (`~${spec.fileSizeMb} MB`) while preserving instruction accuracy.
-                3. **Active Bounds:** Max generation capped at `${settings.maxTokens}` tokens with a `${settings.contextWindow}`-token context window.
-                """.trimIndent()
-            }
-
-            "offline" in lower || "privacy" in lower || "ram" in lower || "model" in lower -> {
-                """
-                **LocalMind Runtime Status (${spec.name}):**
-
-                • **Weights Format:** GGUF `${spec.quantization}` (${spec.parameters} parameters)
-                • **Execution Mode:** 100% offline local inference — airplane-mode safe with unlimited turns
-                • **Inference Config:** Temperature `${"%.2f".format(settings.temperature)}`, Context `${settings.contextWindow}`, Max Tokens `${settings.maxTokens}`, Threads `${settings.threads}`
-
-                Ask me to draft text, explain technical concepts, write code, or brainstorm ideas completely privately.
-                """.trimIndent()
-            }
-
-            isConcisePrompt -> {
-                """
-                [${spec.family} ${spec.parameters} • Offline] Regarding "${prompt.take(64)}":
-
-                1. Keep the core scope focused on measurable constraints first.
-                2. Validate edge cases early before scaling complexity.
-                3. Iterate directly using your current ${settings.contextWindow}-token local context.
-                """.trimIndent()
-            }
-
-            else -> {
-                val turnNote = if (history.size > 1) {
-                    "Continuing from our ${history.size}-message local thread, "
-                } else {
-                    ""
-                }
-                """
-                ${turnNote}here is my offline response generated on **${spec.name}** (`${spec.quantization}`, $tempMode):
-
-                For **"${prompt.trim().take(90)}"**:
-
-                • **Key Takeaway:** Break the problem into small, verifiable steps you can test independently without external dependencies.
-                • **Practical Approach:** Start with the simplest working baseline, verify inputs and constraints, and then optimize only the measured bottleneck.
-                • **Local Context:** Running privately with `${settings.contextWindow}` context tokens and up to `${settings.maxTokens}` output tokens on your device.
-
-                Let me know if you want a deeper breakdown, code example, or a shorter summary.
-                """.trimIndent()
-            }
-        }
+            To get real AI answers from ${spec.name}, download a model in **Model Hub** (or import a `.gguf` file). Once downloaded, LocalMind runs genuine on-device `llama.cpp` inference using your current settings (`temp=${"%.2f".format(settings.temperature)}`, `n_ctx=${settings.contextWindow}`, `max_tokens=${settings.maxTokens}`).
+        """.trimIndent()
     }
 }
